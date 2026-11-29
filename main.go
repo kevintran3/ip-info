@@ -3,11 +3,15 @@ package ipinfo
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
+
+var geoIPClient = &http.Client{Timeout: 5 * time.Second}
 
 type IP struct {
 	Ip            string `json:"ip"`
@@ -29,28 +33,45 @@ type IP struct {
 }
 
 func ParseIP(ipStr string) IP {
-	if len(ipStr) > 0 {
-		ip := net.ParseIP(ipStr)
+	lookupIP := ipStr
+	if ipStr != "" && !slices.Contains([]string{"ipv4", "ipv6"}, ipStr) {
+		ip := net.ParseIP(strings.TrimSpace(ipStr))
+		if ip == nil {
+			return IP{Ip: "not available"}
+		}
 		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 			return IP{
-				Ip:        ipStr,
+				Ip:        ip.String(),
 				IsPrivate: true,
-				Str:       fmt.Sprintf("%s - private IP", ipStr),
+				Str:       fmt.Sprintf("%s - private IP", ip.String()),
 			}
 		}
+		lookupIP = ip.String()
 	}
 
-	apiUrl := fmt.Sprintf("https://api.seeip.org/geoip/%s", ipStr)
-	if slices.Contains([]string{"ipv4", "ipv6"}, ipStr) {
-		apiUrl = fmt.Sprintf("https://%s.seeip.org/geoip/", ipStr)
+	apiURL := fmt.Sprintf("https://api.seeip.org/geoip/%s", lookupIP)
+	if slices.Contains([]string{"ipv4", "ipv6"}, lookupIP) {
+		apiURL = fmt.Sprintf("https://%s.seeip.org/geoip/", lookupIP)
 	}
 
-	resp, err := http.Get(apiUrl)
+	resp, err := geoIPClient.Get(apiURL)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
 		return IP{Ip: "not available"}
 	}
-	data := IP{Ip: ipStr}
-	_ = json.NewDecoder(resp.Body).Decode(&data)
+	if resp == nil || resp.Body == nil {
+		return IP{Ip: "not available"}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return IP{Ip: "not available"}
+	}
+	data := IP{Ip: lookupIP}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
+		return IP{Ip: "not available"}
+	}
 	data.Str = fmt.Sprintf("%s - %s - %s", data.Ip, data.Organization, strings.Join([]string{data.City, data.Region, data.Country}, ", "))
 	return data
 }
@@ -76,12 +97,22 @@ func ClientIP(req *http.Request) string {
 		"X-Forwarded-For",
 	}
 	for _, h := range ipHeaders {
-		if ip, ok := req.Header[h]; ok {
-			return ip[0]
+		for _, value := range req.Header.Values(h) {
+			for _, candidate := range strings.Split(value, ",") {
+				if ip := net.ParseIP(strings.TrimSpace(candidate)); ip != nil {
+					return ip.String()
+				}
+			}
 		}
 	}
-	ip, _, _ := net.SplitHostPort(req.RemoteAddr)
-	return ip
+	ip, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err != nil {
+		ip = req.RemoteAddr
+	}
+	if parsed := net.ParseIP(strings.TrimSpace(ip)); parsed != nil {
+		return parsed.String()
+	}
+	return "not available"
 }
 
 func ParseClientIP(req *http.Request) IP {
